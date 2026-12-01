@@ -34,7 +34,7 @@ from marimo._server.sse import (
     wait_for_http_disconnect,
 )
 from marimo._session.managers.ipc import KernelStartupError
-from marimo._utils.asyncio_utils import cancel_and_wait
+from marimo._utils.asyncio_utils import AsyncQueueReader, cancel_and_wait
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -91,12 +91,20 @@ class SessionEventStream(SessionHandler):
         self._attachment: protocol.Attachment | None = None
         self._unsubscribe: Callable[[], None] | None = None
         self._ready_id = 0
+        self._ready_sent = asyncio.Event()
         self._events: asyncio.Queue[RoutedEvent | _Close | None] = (
             asyncio.Queue()
         )
 
     def notify(self, notification: KernelMessage) -> None:
-        message = deserialize_kernel_message(notification)
+        self.notify_decoded(
+            notification, deserialize_kernel_message(notification)
+        )
+
+    def notify_decoded(
+        self, raw: KernelMessage, message: NotificationMessage
+    ) -> None:
+        del raw
         if self._session is not None and should_filter_operation(
             message.name, is_kiosk=self._is_viewer(self._session)
         ):
@@ -127,6 +135,22 @@ class SessionEventStream(SessionHandler):
             event.position is None or event.position > self._ready_id
         ):
             self._events.put_nowait(event)
+
+    async def _before_session(self) -> None:
+        """Send the notebook as its file has it while the kernel starts."""
+        if self.notebook is not None:
+            return
+        notebook = await self.bridge.notebook_at(self.params.file_key)
+        if notebook is None:
+            return
+        if self.cursor is not None:
+            # The client's cursor predates the session it is about to get.
+            self._events.put_nowait(RoutedEvent(protocol.ResetEvent(data={})))
+            self.cursor = None
+        self._subscribe(notebook)
+        # A starting session loads the file on the event loop, which would
+        # hold back the rest of the snapshot.
+        await self._ready_sent.wait()
 
     async def _prepare_session(self, session: Session) -> None:
         if self.notebook is None:
@@ -192,11 +216,12 @@ class SessionEventStream(SessionHandler):
                         self._events.put_nowait(None)
 
                 listening = asyncio.create_task(connect_and_listen())
+                reader = AsyncQueueReader(self._events)
                 try:
                     while True:
                         try:
-                            event = await asyncio.wait_for(
-                                self._events.get(), self.heartbeat_seconds
+                            event = await reader.get(
+                                timeout=self.heartbeat_seconds
                             )
                         except TimeoutError:
                             yield None
@@ -216,6 +241,8 @@ class SessionEventStream(SessionHandler):
                             ):
                                 continue
                         yield event
+                        if isinstance(event.event, protocol.ReadyEvent):
+                            self._ready_sent.set()
                 finally:
                     await cancel_and_wait(listening)
         finally:

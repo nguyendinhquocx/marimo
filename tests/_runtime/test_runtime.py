@@ -33,6 +33,7 @@ from marimo._messaging.errors import (
 from marimo._messaging.notification import (
     CellNotification,
     ExecutionNotification,
+    RemoveUIElementsNotification,
     VariablesNotification,
     VariableValuesNotification,
 )
@@ -4360,7 +4361,7 @@ class TestStateTransitions:
         assert k.graph.cells[er_2.cell_id].runtime_state == "idle"
 
     @staticmethod
-    async def test_variables_broadcast_always(
+    async def test_variables_broadcast_only_on_change(
         mocked_kernel: MockedKernel, exec_req: ExecReqProvider
     ) -> None:
         k = mocked_kernel.k
@@ -4378,7 +4379,7 @@ class TestStateTransitions:
         )
         assert initial_messages == 1
 
-        # Re-running same cell should now broadcast Variables
+        # Re-running the same cell leaves declarations unchanged
         stream.messages.clear()
         await k.run([er])
         assert (
@@ -4387,7 +4388,7 @@ class TestStateTransitions:
                 for m in stream.operations
                 if isinstance(m, VariablesNotification)
             )
-            == 1
+            == 0
         )
 
         # Adding a new variable should broadcast Variables
@@ -4415,7 +4416,7 @@ class TestStateTransitions:
             == 1
         )
 
-        # Modifying value without changing edges/defs should now broadcast
+        # Modifying a value without changing edges/defs needs no broadcast
         stream.messages.clear()
         er_2.code = "y = 2"
         await k.run([exec_req.get_with_id(er_2.cell_id, er_2.code)])
@@ -4425,7 +4426,7 @@ class TestStateTransitions:
                 for m in stream.operations
                 if isinstance(m, VariablesNotification)
             )
-            == 1
+            == 0
         )
 
         # Deleting a cell should broadcast Variables
@@ -4439,6 +4440,36 @@ class TestStateTransitions:
             )
             == 1
         )
+
+    @staticmethod
+    async def test_variables_empty_and_reordered(
+        mocked_kernel: MockedKernel, exec_req: ExecReqProvider
+    ) -> None:
+        k = mocked_kernel.k
+        stream = mocked_kernel.stream
+
+        def declarations() -> list[VariablesNotification]:
+            return [
+                m
+                for m in stream.operations
+                if isinstance(m, VariablesNotification)
+            ]
+
+        er = exec_req.get("pass")
+        await k.run([er])
+        assert declarations() == [VariablesNotification(variables=[])]
+        stream.messages.clear()
+        await k.run([er])
+        assert declarations() == []
+
+        await k.run([exec_req.get_with_id(er.cell_id, "z = 1\na = 2")])
+        assert [v.name for v in declarations()[0].variables] == ["a", "z"]
+        stream.messages.clear()
+        await k.run([exec_req.get_with_id(er.cell_id, "a = 3\nz = 4")])
+        assert declarations() == []
+
+        await k.delete_cell(DeleteCellCommand(cell_id=er.cell_id))
+        assert declarations() == [VariablesNotification(variables=[])]
 
     @staticmethod
     async def test_variables_broadcast_on_usage_change(
@@ -5797,3 +5828,66 @@ def test_executor_cache_is_owned_by_each_kernel() -> None:
         with mocked_kernel_session() as second:
             assert second.kernel._executor is not first_executor
         assert resolver.call_count == 2
+
+
+@pytest.mark.parametrize("action", ["rerun", "replace", "delete"])
+async def test_cell_cleanup_includes_virtual_files_without_widgets(
+    mocked_kernel: MockedKernel, exec_req: ExecReqProvider, action: str
+) -> None:
+    kernel = mocked_kernel.k
+    await kernel.run([exec_req.get("import marimo as mo")])
+    cell = exec_req.get("mo.Html('<img src=\"/@file/old.png\">')")
+    await kernel.run([cell])
+    mocked_kernel.stream.messages.clear()
+
+    if action == "delete":
+        await kernel.delete_cell(DeleteCellCommand(cell_id=cell.cell_id))
+    elif action == "replace":
+        await kernel.run([exec_req.get_with_id(cell.cell_id, "None")])
+    else:
+        await kernel.run([cell])
+
+    assert (
+        RemoveUIElementsNotification(cell_id=cell.cell_id)
+        in mocked_kernel.stream.parsed_operations
+    )
+
+
+async def test_cached_widget_cleanup_before_replacement(
+    mocked_kernel: MockedKernel, exec_req: ExecReqProvider
+) -> None:
+    kernel = mocked_kernel.k
+    await kernel.run(
+        [
+            exec_req.get("import functools"),
+            exec_req.get("import marimo as mo"),
+            exec_req.get(
+                "@functools.lru_cache\ndef slider():\n    return mo.ui.slider(0, 10)"
+            ),
+        ]
+    )
+    cell = exec_req.get("s = slider()\ns")
+    await kernel.run([cell])
+    original = kernel.globals["s"]
+    await kernel.run([cell])
+    assert kernel.globals["s"] is original
+    mocked_kernel.stream.messages.clear()
+
+    await kernel.run(
+        [exec_req.get_with_id(cell.cell_id, "s = mo.ui.slider(20, 30)\ns")]
+    )
+
+    replacement = kernel.globals["s"]
+    assert (replacement._id, replacement.value) == (original._id, 20)
+    messages = mocked_kernel.stream.parsed_operations
+    cleanup = messages.index(
+        RemoveUIElementsNotification(cell_id=cell.cell_id)
+    )
+    output = next(
+        i
+        for i, message in enumerate(messages)
+        if isinstance(message, CellNotification)
+        and message.cell_id == cell.cell_id
+        and message.output is not None
+    )
+    assert cleanup < output

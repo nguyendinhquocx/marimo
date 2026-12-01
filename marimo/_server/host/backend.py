@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 
 from marimo import _loggers
 from marimo._core import backend as be, protocol
-from marimo._core.errors import NoRuntime
+from marimo._core.errors import Conflict
 from marimo._messaging.input import InputReply
 from marimo._messaging.notification import (
     NotebookDocumentTransactionNotification,
@@ -400,7 +400,7 @@ class SessionBackend(SessionConsumer):
     def reply_input(self, input_id: protocol.ItemId, value: str) -> None:
         session = self.session
         if session is None:
-            raise NoRuntime("The runtime waiting for input has ended")
+            raise Conflict("The runtime waiting for input has ended")
         session.reply_input(InputReply(input_id, value))
 
     def interrupt(self) -> None:
@@ -517,7 +517,14 @@ class SessionBackend(SessionConsumer):
         self._observe(report)
 
     def notify(self, notification: KernelMessage) -> None:
-        message = deserialize_kernel_message(notification)
+        self.notify_decoded(
+            notification, deserialize_kernel_message(notification)
+        )
+
+    def notify_decoded(
+        self, raw: KernelMessage, message: NotificationMessage
+    ) -> None:
+        del raw
         with self._sink.deferred():
             event = notification_event(self._notebook_id, message)
             if event is not None:

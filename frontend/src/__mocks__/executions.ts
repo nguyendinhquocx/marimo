@@ -19,7 +19,10 @@ import {
   type Result,
 } from "@/core/notebook/replica";
 import { shown } from "@/core/notebook/replica";
-import { activeNotebookReplicaAtom } from "@/core/session/active-notebook";
+import {
+  activeNotebookReplicaAtom,
+  activeNotebookFrameAtom,
+} from "@/core/session/active-notebook";
 
 type Store = ReturnType<typeof createStore>;
 
@@ -105,7 +108,7 @@ function mirror(entries: ExecutionEntries): Executions {
   >();
   for (const { items = [], bindings = [], ...record } of records) {
     if (record.cell_id !== null) {
-      // The host retains one execution per cell on the stream.
+      // Model a host that retires the cell's previous execution at queue time.
       const previous = latest.get(record.cell_id);
       if (previous !== undefined) {
         executions.delete(previous);
@@ -319,6 +322,8 @@ export const MockExecutions = {
       resultsAtom: atom(results(entries)),
     } satisfies NotebookReplica;
     store.set(activeNotebookReplicaAtom, replica);
+    // Selector tests share current inputs; frame scheduling is tested separately.
+    store.set(activeNotebookFrameAtom, replica);
     return replica;
   },
 };

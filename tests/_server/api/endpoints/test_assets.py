@@ -35,6 +35,7 @@ from tests._server.mocks import (
     workspace_scope,
 )
 from tests._server.templates.utils import parse_mount_config
+from tests.utils import assert_call_counts
 
 if TYPE_CHECKING:
     from starlette.testclient import TestClient
@@ -62,6 +63,24 @@ def test_index(client: TestClient) -> None:
 
     # Check for /public file service worker
     assert "public-files-sw.js" in content
+
+
+def test_index_and_public_files_compile_no_cell(client: TestClient) -> None:
+    app_state = AppState.from_app(cast(Any, client.app))
+    file_key = app_state.session_manager.workspace.get_unique_file_key()
+    assert file_key is not None
+    public_dir = Path(file_key).parent / "public"
+    public_dir.mkdir(parents=True, exist_ok=True)
+    (public_dir / "served.txt").write_text("served")
+
+    with assert_call_counts({"marimo._ast.compiler.compile_cell": 0}):
+        index = client.get("/", headers=token_header())
+        public = client.get(
+            "/public/served.txt",
+            headers={**token_header(), "X-Notebook-Id": file_key},
+        )
+
+    assert (index.status_code, public.status_code) == (200, 200)
 
 
 @with_workspace(FixedFilesWorkspace([]))
@@ -1014,3 +1033,55 @@ def test_index_does_not_provision_a_notebook(
     assert "notebookId" not in config
     assert bridge.host.notebooks == initial_notebooks
     assert not state.session_manager.sessions
+
+
+@pytest.mark.parametrize(
+    ("filename", "immutable"),
+    [
+        ("index-Ab12_-Cd.js", True),
+        ("style-aBcD1234.css", True),
+        ("plain.js", False),
+        ("index.html", False),
+    ],
+)
+@pytest.mark.parametrize("encoding", ["gzip", "identity"])
+def test_asset_cache_and_compression(tmp_path, filename, immutable, encoding):
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    from starlette.testclient import TestClient
+
+    from marimo._server.static_assets import static_assets
+
+    content = b"const value = 123;\n" * 1000
+    (tmp_path / filename).write_bytes(content)
+    app = Starlette(
+        routes=[
+            Mount(
+                "/assets",
+                static_assets(tmp_path),
+            )
+        ]
+    )
+    with TestClient(app) as client:
+        response = client.get(
+            f"/assets/{filename}", headers={"Accept-Encoding": encoding}
+        )
+        assert response.content == content
+        if encoding == "gzip":
+            assert int(response.headers["content-length"]) < len(content)
+            assert "Accept-Encoding" in response.headers["vary"]
+        assert response.headers.get("cache-control") == (
+            "public, max-age=31536000, immutable" if immutable else None
+        )
+        assert response.headers.get("content-encoding") == (
+            "gzip" if encoding == "gzip" else None
+        )
+        cached = client.get(
+            f"/assets/{filename}",
+            headers={"If-None-Match": response.headers["etag"]},
+        )
+        assert cached.status_code == 304
+        assert cached.headers.get("cache-control") == response.headers.get(
+            "cache-control"
+        )
+        assert client.get("/assets/missing-Ab12_-Cd.js").status_code == 404

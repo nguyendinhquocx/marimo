@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from generate import openapi
 from jsonschema import Draft202012Validator, FormatChecker
 
 if TYPE_CHECKING:
@@ -20,6 +20,22 @@ if TYPE_CHECKING:
     import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
+OPENAPI = (
+    ROOT.parents[1] / "packages" / "host-protocol" / "scripts" / "openapi.ts"
+)
+
+
+def openapi(*, experimental: bool = False) -> dict[str, Any]:
+    """Ask the host protocol package for its OpenAPI document."""
+    printed = subprocess.run(
+        ["node", str(OPENAPI), *(["--experimental"] if experimental else [])],
+        check=True,
+        capture_output=True,
+    )
+    document: dict[str, Any] = json.loads(printed.stdout)
+    return document
+
+
 SPEC = openapi()
 KINDS = (
     "host",
@@ -71,7 +87,8 @@ class Frame:
         elif self.event in KINDS:
             validate(f"{self.event.title()}Message", value)
         elif self.event in REMOVAL_EVENTS:
-            validate("RemovedMessage", value)
+            kind = self.event.removesuffix(".removed")
+            validate(f"{kind.title()}RemovedMessage", value)
         return value
 
 
@@ -197,6 +214,18 @@ def ended(frame: Frame) -> bool:
         frame.event == "runtime"
         and frame.message()["runtime"]["state"]["status"] == "ended"
     )
+
+
+def check_execution_item_owners(snapshot: list[Frame]) -> None:
+    """Check a fresh snapshot that selected executions and their items."""
+    executions = {record["id"] for record in objects(snapshot, "execution")}
+    for frame in snapshot:
+        if frame.event in ("output", "console", "input", "variable"):
+            item = frame.message()[frame.event]
+            assert item["execution_id"] in executions, (
+                f"{frame.event} {item['id']} has missing execution "
+                f"{item['execution_id']} at ready"
+            )
 
 
 def document_state(

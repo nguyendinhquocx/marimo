@@ -743,43 +743,29 @@ app._unparsable_cell(
         assert fndef == expected
 
     def test_safe_serialize_cell_handles_syntax_error(self) -> None:
-        """Test that safe_serialize_cell falls back when ast_parse fails.
-
-        This test mocks ast_parse to fail, exercising the except block in
-        safe_serialize_cell that falls back to generate_unparsable_cell.
-        Goes through the full codegen path via generate_filecontents.
-        """
-        # Create a simple cell that would normally serialize fine
-        code = "x = 1"
-        name = "test_cell"
-
-        # Mock ast_parse to raise SyntaxError and mock the logger
-        with (
-            patch("marimo._ast.codegen.ast_parse") as mock_ast_parse,
-            patch("marimo._ast.codegen.LOGGER.warning") as mock_warning,
-        ):
-            mock_ast_parse.side_effect = SyntaxError("Mock syntax error")
-
-            # Go through the full codegen path
-            result = wrap_generate_filecontents([code], [name])
-
-            # Verify ast_parse was called
-            assert mock_ast_parse.called
-
-            # Verify the result contains an unparsable cell format
-            # (it should contain the original code)
-            assert "x = 1" in result
-            # Unparsable cells use app._unparsable_cell wrapper
-            assert "app._unparsable_cell" in result
-            # Verify it has the cell name
-            assert name in result
-
-            # Verify warning was logged with the correct message
-            assert mock_warning.called
-            warning_message = mock_warning.call_args[0][0]
-            assert "falling back to unparsable cell" in warning_message
-            assert name in warning_message
-            assert "Mock syntax error" in warning_message
+        """Invalid serialized output stays recoverable on cache hits."""
+        codegen._validate_serialized_cell.cache_clear()
+        try:
+            with (
+                patch(
+                    "marimo._ast.codegen.ast_parse",
+                    side_effect=SyntaxError("Mock syntax error"),
+                ) as mock_ast_parse,
+                patch("marimo._ast.codegen.LOGGER.warning") as mock_warning,
+            ):
+                for _ in range(2):
+                    result = wrap_generate_filecontents(
+                        ["x = 1"], ["test_cell"]
+                    )
+                    assert "x = 1" in result
+                    assert "app._unparsable_cell" in result
+                    assert "test_cell" in result
+                mock_ast_parse.assert_called_once()
+                warning_message = mock_warning.call_args[0][0]
+                assert "falling back to unparsable cell" in warning_message
+                assert "test_cell" in warning_message
+        finally:
+            codegen._validate_serialized_cell.cache_clear()
 
     @staticmethod
     def test_generate_app_constructor_with_auto_download() -> None:
@@ -2492,6 +2478,55 @@ def test_format_markdown_preserves_string_value(
         _markdown_value(formatted)
         == "\n" + dedent(_markdown_value(code)).strip() + "\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # Two or more trailing spaces are a Markdown hard line break
+        ('mo.md("""\n    a  \n    b\n""")', 'mo.md("""\na  \nb\n""")'),
+        ('mo.md("""\n    a   \n    b\n""")', 'mo.md("""\na   \nb\n""")'),
+        # A hard break at the end of the cell renders nothing, so it is dropped
+        ('mo.md("""\n    a  \n    b  \n""")', 'mo.md("""\na  \nb\n""")'),
+        # A single trailing space, a tab and whitespace-only lines are noise
+        ('mo.md("""\n    a \n    b\n""")', 'mo.md("""\na\nb\n""")'),
+        ('mo.md("""\n    a\t\n    b\n""")', 'mo.md("""\na\nb\n""")'),
+        ('mo.md("""\n    a\n      \n    b\n""")', 'mo.md("""\na\n\nb\n""")'),
+    ],
+)
+def test_format_markdown_trailing_whitespace(code: str, expected: str) -> None:
+    assert codegen.format_markdown(compile_cell(code)) == expected
+
+
+def test_markdown_hard_line_break_survives_save(tmp_path: Path) -> None:
+    import marimo as mo
+
+    path = tmp_path / "notebook.py"
+    path.write_text(
+        wrap_generate_filecontents(
+            [
+                "import marimo as mo",
+                'mo.md(r"""\nfirst line  \nsecond line\n""")',
+            ]
+        )
+    )
+    app = load.load_app(path)
+    assert app is not None
+    saved = codegen.generate_filecontents(
+        codes=list(app._cell_manager.codes()),
+        names=list(app._cell_manager.names()),
+        cell_configs=list(app._cell_manager.configs()),
+    )
+    assert "    first line  \n    second line\n" in saved
+
+    path.write_text(saved)
+    reloaded = load.load_app(path)
+    assert reloaded is not None
+    markdown = compiler.extract_markdown(
+        list(reloaded._cell_manager.codes())[1]
+    )
+    assert markdown == "first line  \nsecond line"
+    assert "<br" in mo.md(markdown).text
 
 
 def test_format_markdown_keeps_cell_with_escaped_newline() -> None:

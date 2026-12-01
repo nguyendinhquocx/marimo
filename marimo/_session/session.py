@@ -20,7 +20,10 @@ from marimo._messaging.notebook.document import NotebookDocument
 from marimo._messaging.notification import (
     NotificationMessage,
 )
-from marimo._messaging.serde import serialize_kernel_message
+from marimo._messaging.serde import (
+    deserialize_kernel_message,
+    serialize_kernel_message,
+)
 from marimo._messaging.types import KernelMessage
 from marimo._runtime import commands
 from marimo._runtime.commands import (
@@ -250,6 +253,7 @@ class SessionImpl(Session):
         self.room = Room()
         self.connection_generation = 0
         self._kernel_manager = kernel_manager
+        self._instantiated = False
         self.ttl_seconds = (
             ttl_seconds if ttl_seconds is not None else _DEFAULT_TTL_SECONDS
         )
@@ -490,12 +494,16 @@ class SessionImpl(Session):
         """Broadcast a notification to session consumers."""
         if isinstance(operation, bytes):
             notification = operation
+            decoded = deserialize_kernel_message(operation)
         else:
+            decoded = operation
             notification = serialize_kernel_message(operation)
 
         # Consumers must observe a view that already includes this notification.
-        self._event_bus.emit_notification_sent(self, notification)
-        self.room.broadcast(notification, except_consumer=from_consumer_id)
+        self._event_bus.emit_notification_sent(self, notification, decoded)
+        self.room.broadcast(
+            notification, decoded=decoded, except_consumer=from_consumer_id
+        )
 
     def close(self, *, graceful: bool = False) -> None:
         """
@@ -526,7 +534,9 @@ class SessionImpl(Session):
         http_request: HTTPRequest | None,
         execution_requests: Sequence[ExecuteCellCommand] | None = None,
     ) -> None:
-        """Instantiate the app."""
+        """Submit initialization once per kernel. Retry failed submissions."""
+        if self._instantiated:
+            return
         app = self.app_file_manager.app
 
         if execution_requests is None:
@@ -553,6 +563,8 @@ class SessionImpl(Session):
             ),
             from_consumer_id=None,
         )
+
+        self._instantiated = True
 
     def __repr__(self) -> str:
         return format_repr(

@@ -17,11 +17,14 @@ from marimo._core.errors import (
     DecisionRequired,
     Invalid,
     NotFound,
+    PreconditionFailed,
 )
 from marimo._core.executions import Executions
 from marimo._core.host import Host
 from marimo._core.notebook import Notebook
+from marimo._core.result import Err, Ok, Result
 from marimo._runtime.commands import RenameNotebookCommand
+from marimo._server.app_defaults import AppDefaults
 from marimo._server.host import OPERATIONS, document as documents
 from marimo._server.host.analysis import HostAnalyzer
 from marimo._server.host.backend import RequestMetadata, SessionBackend
@@ -256,21 +259,18 @@ class SessionBridge(SessionEventListener):
         # The text is read first, so that a change landing between the
         # two reads makes the next save ask rather than overwrite.
         text = _read_text(file)
-        cells, app_config = documents.from_file_manager(
-            self._file_manager(str(file))
-        )
+        cells, app_config = documents.from_file(str(file), self._defaults())
         return _FileContents(text, cells, app_config)
 
+    def _defaults(self) -> AppDefaults | None:
+        if self._config_manager is None:
+            return None
+        return AppDefaults.from_config_manager(self._config_manager)
+
     def _file_manager(self, path: str) -> AppFileManager:
-        from marimo._server.app_defaults import AppDefaults
         from marimo._session.notebook import AppFileManager
 
-        defaults = (
-            None
-            if self._config_manager is None
-            else AppDefaults.from_config_manager(self._config_manager)
-        )
-        return AppFileManager(path, defaults=defaults)
+        return AppFileManager(path, defaults=self._defaults())
 
     async def save(
         self,
@@ -279,7 +279,7 @@ class SessionBridge(SessionEventListener):
         if_match: Sequence[str] | None,
         decisions: Mapping[str, str] | None = None,
         request_id: str,
-    ) -> protocol.EditResponse:
+    ) -> Result[protocol.EditResponse, PreconditionFailed | DecisionRequired]:
         """Write the document to its file and record the revision written.
 
         With a session attached, the session's own file manager writes
@@ -316,15 +316,19 @@ class SessionBridge(SessionEventListener):
                 raise Conflict("The notebook has no file to save to")
             # Check and snapshot only after waiting for the file lock.
             if if_match is not None:
-                notebook.require_revision(if_match)
+                current = notebook.require_revision(if_match)
+                if not current.ok:
+                    return current
             revision = notebook.document
             session = self.session_for_notebook(notebook.id)
             if session is None and await self._file_changed(notebook.id, file):
                 answer = (decisions or {}).get(_FILE_CHANGED.id)
                 if answer is None:
-                    raise DecisionRequired(
-                        "The file changed outside marimo",
-                        decisions=(_FILE_CHANGED,),
+                    return Err(
+                        DecisionRequired(
+                            "The file changed outside marimo",
+                            decisions=(_FILE_CHANGED,),
+                        )
                     )
                 if answer == "reload":
                     return await self._reload(
@@ -355,7 +359,7 @@ class SessionBridge(SessionEventListener):
             if session is None:
                 self._file_texts[notebook.id] = text
             document = notebook.mark_saved(etag, request_id=request_id)
-            return protocol.EditResponse(document=document, cells={})
+            return Ok(protocol.EditResponse(document=document, cells={}))
 
     def _write(
         self,
@@ -403,18 +407,25 @@ class SessionBridge(SessionEventListener):
         notebook: Notebook,
         file: Path,
         before: protocol.Etag,
-        request_id: str,
-    ) -> protocol.EditResponse:
+        request_id: str | None,
+    ) -> Result[protocol.EditResponse, PreconditionFailed]:
         """Replace the document with the file's contents as the saved revision."""
         loaded = await self._load(file)
         if loaded is None:
             raise Conflict("The notebook file could not be loaded")
         # An edit may have landed while the file was read. Replacing the
         # document now would lose it.
-        notebook.require_revision([before])
+        current = notebook.require_revision([before])
+        if not current.ok:
+            return current
         self._file_texts[notebook.id] = loaded.text
-        return notebook.replace(
-            loaded.cells, loaded.app_config, saved=True, request_id=request_id
+        return Ok(
+            notebook.replace(
+                loaded.cells,
+                loaded.app_config,
+                saved=True,
+                request_id=request_id,
+            )
         )
 
     async def edit(
@@ -423,31 +434,37 @@ class SessionBridge(SessionEventListener):
         changes: Sequence[protocol.Change],
         *,
         request_id: str,
-    ) -> protocol.EditResponse:
+    ) -> Result[protocol.EditResponse, PreconditionFailed]:
         """Apply an edit to the document, and to the session when there is one.
 
         The file is not written. The session mirrors the edit back with
         its own app config, so the response carries the document as it
         stands after that, which is the one the client reads next.
 
+        Returns `PreconditionFailed` if a precondition is stale.
+
         Raises:
-            PreconditionFailed: If a precondition is stale.
             Invalid: If a change could not apply to any state.
         """
         notebook = await self.host.notebook(notebook_id)
-        response = notebook.edit(changes, request_id=request_id)
+        edited = notebook.edit(changes, request_id=request_id)
+        if not edited.ok:
+            return edited
+        response = edited.value
         session = self.session_for_notebook(notebook.id)
         if session is None:
-            return response
+            return edited
         self._mirrored.pop(notebook.id, None)
         documents.apply_to_session(
             session, notebook.document, self._put_for(notebook.id)
         )
         mirrored = self._mirrored.pop(notebook.id, None)
         if mirrored is None:
-            return response
-        return protocol.EditResponse(
-            cells=response.cells, document=mirrored.document
+            return edited
+        return Ok(
+            protocol.EditResponse(
+                cells=response.cells, document=mirrored.document
+            )
         )
 
     def session_snapshot(
@@ -815,20 +832,10 @@ class SessionBridge(SessionEventListener):
         if self.app_sessions is not None:
             notebook_id = self.app_sessions.register(session)
             notebook = self.host.notebooks[notebook_id]
+        elif path is None:
+            notebook = self.index.untitled(session.initialization_id)
         else:
-            notebook = self.index.notebook_for(path)
-            if notebook is None:
-                notebook = (
-                    self.index.untitled(session.initialization_id)
-                    if path is None
-                    else self.index.ensure(path)
-                )
-            if notebook is None and path is not None:
-                try:
-                    notebook = self.index.register_open_notebook(path)
-                except HTTPException as exc:
-                    if exc.status_code != HTTPStatus.NOT_FOUND:
-                        raise
+            notebook = self._record(path)
         if notebook is None:
             LOGGER.debug("Not publishing session for %s", path)
             return None
@@ -837,6 +844,50 @@ class SessionBridge(SessionEventListener):
         except Conflict:
             LOGGER.debug("Not publishing a second session for %s", path)
             return None
+
+    def _record(self, path: str) -> protocol.Notebook | None:
+        """The catalog record for a notebook file, added if it is new."""
+        notebook = self.index.notebook_for(path) or self.index.ensure(path)
+        if notebook is None:
+            try:
+                notebook = self.index.register_open_notebook(path)
+            except HTTPException as exc:
+                if exc.status_code != HTTPStatus.NOT_FOUND:
+                    raise
+        return notebook
+
+    async def notebook_at(self, file_key: str) -> Notebook | None:
+        """Load the notebook whose file a session under `file_key` opens.
+
+        A document read earlier is read again, so it has the cells the
+        session is about to load, unless it has edits the file does not.
+
+        Return `None` for an app, a notebook without a file, and a file
+        that cannot be read, which the session reports when it starts.
+        """
+        if self.app_sessions is not None:
+            return None
+        path = self._manager.resolve_file_key(file_key)
+        if path is None:
+            return None
+        record = self._record(path)
+        if record is None:
+            return None
+        try:
+            notebook = self.host.peek_notebook(record.id)
+            if notebook is None:
+                return await self.host.notebook(record.id)
+            async with self._files_lock:
+                if (
+                    self.session_for_notebook(record.id) is None
+                    and notebook.saved_etag == notebook.document.etag
+                ):
+                    await self._reload(
+                        notebook, Path(path), notebook.document.etag, None
+                    )
+        except Conflict:
+            return None
+        return notebook
 
     async def bind(
         self, notebook_id: protocol.NotebookId, session: Session

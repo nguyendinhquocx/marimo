@@ -5,14 +5,21 @@ import type { NotebookTransport } from "@marimo-team/client";
 import type * as Protocol from "@marimo-team/client/protocol";
 import { createStore } from "jotai";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { mockAnimationFrames } from "@/__mocks__/animation-frames";
 import { MockExecutions } from "@/__mocks__/executions";
 import { cellId, runId } from "@/__tests__/branded";
-import { createNotebookReplica } from "@/core/notebook/replica";
+import {
+  createNotebookReplica,
+  createReplicaFrame,
+} from "@/core/notebook/replica";
 import {
   fakeBackend,
   fixtureMessages,
 } from "@/core/notebook/replica/__tests__/fixtures";
-import { activeNotebookReplicaAtom } from "@/core/session/active-notebook";
+import {
+  activeNotebookReplicaAtom,
+  activeNotebookFrameAtom,
+} from "@/core/session/active-notebook";
 import { Deferred } from "@/utils/Deferred";
 import {
   acceptRun,
@@ -33,7 +40,7 @@ const text = (data: string): Protocol.Media => ({
 
 type Record = Protocol.Execution | Protocol.Output;
 
-async function setup() {
+async function setup(advanceFrame = mockAnimationFrames()) {
   interface Attempt {
     message: Parameters<NotebookTransport>[1]["message"];
     drop(): void;
@@ -48,12 +55,21 @@ async function setup() {
       }),
   });
   const store = createStore();
+  const lifetime = new AbortController();
+  onTestFinished(() => lifetime.abort());
   const replica = createNotebookReplica(store);
+  store.set(
+    activeNotebookFrameAtom,
+    createReplicaFrame(store, replica, { signal: lifetime.signal }),
+  );
   store.set(activeNotebookReplicaAtom, replica);
   const disconnect = replica.connect(backend, { onNotification: vi.fn() });
   onTestFinished(disconnect);
   let attempt = await opened.promise;
-  const message: Attempt["message"] = (frame) => attempt.message(frame);
+  const message: Attempt["message"] = (frame) => {
+    attempt.message(frame);
+    advanceFrame();
+  };
   const reconnect = async () => {
     opened = new Deferred<Attempt>();
     attempt.drop();
@@ -152,6 +168,78 @@ describe("output lifetime", () => {
       expect([...store.get(cellExecutionInputsAtom).requested]).toEqual([]);
     },
   );
+
+  it.each([
+    ["previous", "output", "running"],
+    ["running", "previous", "output"],
+    ["running", "output", "previous"],
+    ["output", "previous", "running"],
+  ] as const)(
+    "recovers the display from a snapshot ordered %s, %s, %s",
+    async (...order) => {
+      const { store, replica, snapshot, emit, remove } = await setup();
+      const [previous, output] = MockExecutions.shown(C1, text("42"));
+      const running = MockExecutions.running(C1);
+      const records = { previous, output, running };
+      snapshot(order.map((key) => records[key]));
+      expect(store.get(cellOutputAtom(C1))?.data).toBe("42");
+      expect(store.get(replica.executionsAtom).latest.get(C1)).toBe(running.id);
+
+      emit(MockExecutions.output(running, null));
+      emit(MockExecutions.output(previous, text("late")));
+      expect(store.get(replica.executionsAtom).latest.get(C1)).toBe(running.id);
+      expect(store.get(cellOutputAtom(C1))).toBeNull();
+
+      emit(MockExecutions.output(running, text("43")));
+      emit({ ...MockExecutions.completed(C1), id: running.id });
+      remove(previous);
+      expect(store.get(cellOutputAtom(C1))?.data).toBe("43");
+    },
+  );
+
+  it("keeps the display through a superseded attempt and its replacement", async () => {
+    const advanceFrame = mockAnimationFrames();
+    const live = await setup(advanceFrame);
+    const [previous, output] = MockExecutions.shown(C1, text("42"));
+    live.snapshot([previous, output]);
+    const queued = MockExecutions.queued(C1);
+    live.emit(queued);
+    live.emit({
+      ...queued,
+      state: {
+        status: "completed",
+        started_at: null,
+        completed_at: MockExecutions.T1,
+        outcome: {
+          kind: "skipped",
+          reason: "superseded",
+          message: "Changed while queued",
+          related: [],
+        },
+        depends_on: {},
+      },
+    });
+    expect(live.store.get(cellOutputAtom(C1))?.data).toBe("42");
+    live.remove(queued);
+
+    const fresh = await setup(advanceFrame);
+    fresh.snapshot([previous, output]);
+    const replacement = MockExecutions.queued(C1);
+    for (const editor of [live, fresh]) {
+      expect(
+        editor.store.get(editor.replica.executionsAtom).latest.get(C1),
+      ).toBe(previous.id);
+      editor.emit(replacement);
+      expect(editor.store.get(cellOutputAtom(C1))?.data).toBe("42");
+      editor.emit({
+        ...replacement,
+        state: { status: "running", started_at: MockExecutions.T1 },
+      });
+      expect(editor.store.get(cellOutputAtom(C1))?.data).toBe("42");
+      editor.emit(MockExecutions.output(replacement, text("43")));
+      expect(editor.store.get(cellOutputAtom(C1))?.data).toBe("43");
+    }
+  });
 
   it("keeps a changed display visible after its execution retires", async () => {
     const { store, replica, emit, remove, snapshot } = await setup();
