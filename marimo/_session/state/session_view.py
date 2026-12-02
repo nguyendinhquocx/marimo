@@ -33,6 +33,7 @@ from marimo._messaging.notification import (
     NotificationMessage,
     PdbInputNotification,
     PdbOutputNotification,
+    RemoveUIElementsNotification,
     SQLSchemaListPreviewNotification,
     SQLTableListPreviewNotification,
     SQLTablePreviewNotification,
@@ -55,6 +56,7 @@ from marimo._runtime.commands import (
     ModelUpdateMessage,
     SetBreakpointsCommand,
     SyncGraphCommand,
+    UpdateAgentAttachmentsCommand,
     UpdateUIElementCommand,
 )
 from marimo._runtime.layout.layout import LayoutConfig
@@ -255,6 +257,7 @@ class SessionView:
         self.ui_element_messages: dict[
             UIElementId, list[UIElementMessageNotification]
         ] = {}
+        self._ui_message_ids_by_cell: dict[CellId_t, list[UIElementId]] = {}
 
         # Startup logs for startup command - only one at a time
         self.startup_logs: StartupLogsNotification | None = None
@@ -298,6 +301,8 @@ class SessionView:
         self.add_notification(deserialize_kernel_message(raw_notification))  # type: ignore[arg-type]
 
     def add_control_request(self, request: CommandMessage) -> None:
+        if isinstance(request, UpdateAgentAttachmentsCommand):
+            return
         self._touch()
 
         if isinstance(request, UpdateUIElementCommand):
@@ -606,7 +611,22 @@ class SessionView:
             ui_element_id = notification.ui_element
             if ui_element_id not in self.ui_element_messages:
                 self.ui_element_messages[ui_element_id] = []
+                # IDs end in "-<counter>"; cell IDs can contain hyphens.
+                cell_id, separator, _ = ui_element_id.rpartition("-")
+                if separator:
+                    self._ui_message_ids_by_cell.setdefault(
+                        CellId_t(cell_id), []
+                    ).append(ui_element_id)
             self.ui_element_messages[ui_element_id].append(notification)
+
+        elif isinstance(notification, RemoveUIElementsNotification):
+            # Reruns reuse element IDs, so drop the previous run's messages.
+            element_ids = self._ui_message_ids_by_cell.pop(
+                notification.cell_id, None
+            )
+            if element_ids is not None:
+                for ui_element_id in element_ids:
+                    del self.ui_element_messages[ui_element_id]
 
         elif isinstance(notification, ModelLifecycleNotification):
             model_id = notification.model_id
