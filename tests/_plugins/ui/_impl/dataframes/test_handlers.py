@@ -18,6 +18,7 @@ from marimo._plugins.ui._impl.dataframes.transforms.handlers import (
 )
 from marimo._plugins.ui._impl.dataframes.transforms.types import (
     AggregateTransform,
+    Aggregation,
     ColumnConversionTransform,
     DataFrameType,
     ExpandDictTransform,
@@ -36,6 +37,7 @@ from marimo._plugins.ui._impl.dataframes.transforms.types import (
     Transform,
     Transformations,
     TransformType,
+    UniqueKeep,
     UniqueTransform,
 )
 from marimo._plugins.ui._impl.tables.narwhals_table import (
@@ -1609,6 +1611,35 @@ class TestTransformHandler:
         assert_frame_equal(result, expected)
 
     @staticmethod
+    @pytest.mark.parametrize("drop_na", [True, False])
+    @pytest.mark.parametrize(
+        "backend", ["pandas", "polars", "pyarrow", "ibis", "duckdb"]
+    )
+    def test_group_by_drop_na(backend: str, drop_na: bool) -> None:
+        data = {
+            "A": ["x", None, "y"],
+            "B": ["a", "b", None],
+            "C": [None, 2, 3],
+        }
+        if backend == "duckdb":
+            # Older DuckDB relations need the connection to stay alive.
+            connection = pytest.importorskip("duckdb").connect()
+            df = connection.from_df(pd.DataFrame(data))
+        else:
+            (df,) = create_test_dataframes(data, include=[backend])
+        transform = GroupByTransform(
+            type=TransformType.GROUP_BY,
+            column_ids=["A", "B"],
+            drop_na=drop_na,
+            aggregation="count",
+            aggregation_column_ids=["C"],
+        )
+        result = collect_df(apply(df, transform))
+        assert sorted(result["C_count"].to_list()) == (
+            [0] if drop_na else [0, 1, 1]
+        )
+
+    @staticmethod
     @pytest.mark.parametrize(
         ("df", "expected"),
         [
@@ -1919,73 +1950,59 @@ class TestTransformHandler:
 
     @staticmethod
     @pytest.mark.parametrize(
-        (
-            "df",
-            "expected_first",
-            "expected_last",
-            "expected_none",
-            "expected_any",
+        "df",
+        create_test_dataframes(
+            {"A": ["b", "a", "c", "a", "b"], "B": [1, 2, 3, 4, 5]},
         ),
+    )
+    @pytest.mark.parametrize(
+        ("keep", "expected"),
         [
-            *[
-                (df, exp_first, exp_last, exp_none, exp_any)
-                for df, exp_first, exp_last, exp_none, exp_any in zip(
-                    create_test_dataframes(
-                        {"A": ["a", "a", "b", "b", "c"], "B": [1, 2, 3, 4, 5]},
-                    ),
-                    create_test_dataframes(
-                        {"A": ["a", "b", "c"], "B": [1, 3, 5]},
-                    ),
-                    create_test_dataframes(
-                        {"A": ["a", "b", "c"], "B": [2, 4, 5]},
-                    ),
-                    create_test_dataframes(
-                        {"A": ["c"], "B": [5]},
-                    ),
-                    create_test_dataframes(
-                        {"A": ["a", "b", "c"], "B": [1, 3, 5]},
-                    ),
-                    strict=False,
-                )
-            ],
+            ("first", [("b", 1), ("a", 2), ("c", 3)]),
+            ("last", [("c", 3), ("a", 4), ("b", 5)]),
+            ("none", [("c", 3)]),
         ],
     )
     def test_unique(
-        df: DataFrameType,
-        expected_first: DataFrameType,
-        expected_last: DataFrameType,
-        expected_none: DataFrameType,
-        expected_any: DataFrameType,
+        df: DataFrameType, keep: UniqueKeep, expected: list[tuple[str, int]]
     ) -> None:
-        for keep, expected in [
-            ("first", expected_first),
-            ("last", expected_last),
-            ("none", expected_none),
-        ]:
-            transform = UniqueTransform(
-                type=TransformType.UNIQUE, column_ids=["A"], keep=keep
-            )
-            result = apply(df, transform)
-            # Order may not be preserved across backends, sort before comparing
-            nw_result = collect_df(result)
-            nw_expected = collect_df(expected)
-            assert_frame_equal(
-                nw_expected.sort("A"),
-                nw_result.sort("A"),
-            )
+        transform = UniqueTransform(
+            type=TransformType.UNIQUE, column_ids=["A"], keep=keep
+        )
+        rows = collect_df(apply(df, transform)).rows()
+        if nw.dependencies.is_ibis_table(df):
+            # SQL relations have no intrinsic row order.
+            assert sorted(rows) == sorted(expected)
+        else:
+            assert rows == expected
 
+    @staticmethod
+    @pytest.mark.parametrize("keep", ["first", "last"])
+    def test_unique_requests_stable_order(keep: UniqueKeep) -> None:
+        # Unordered Polars results can match input order by chance.
+        df = Mock(spec=nw.LazyFrame)
+        transform = UniqueTransform(
+            type=TransformType.UNIQUE, column_ids=["A"], keep=keep
+        )
+        NarwhalsTransformHandler.handle_unique(df, transform)
+        df.collect.return_value.unique.assert_called_once_with(
+            subset=["A"], keep=keep, maintain_order=True
+        )
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {"A": ["a", "a", "b", "b", "c"], "B": [1, 2, 3, 4, 5]},
+        ),
+    )
+    def test_unique_any(df: DataFrameType) -> None:
         transform = UniqueTransform(
             type=TransformType.UNIQUE, column_ids=["A"], keep="any"
         )
         result = apply(df, transform)
-        # For "any" mode, order is not guaranteed, so sort both before comparing
-        nw_result = collect_df(result)
-        nw_expected = collect_df(expected_any)
-        assert_frame_equal(
-            nw_expected.sort("A"),
-            nw_result.sort("A"),
-        )
         assert type(result) is type(df)
+        assert sorted(collect_df(result)["A"].to_list()) == ["a", "b", "c"]
 
     @staticmethod
     @pytest.mark.parametrize(
@@ -2196,6 +2213,149 @@ class TestTransformHandler:
         assert_frame_equal_with_nans(
             result, expected, allow_nan_equals_zero=True
         )
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {
+                "store": [None, None, None, None, "north"],
+                "year": [2025, 2025, 2025, 2026, 2025],
+                "quarter": ["q1", "q1", "q1", "q1", "q2"],
+                "channel": [None, None, None, "web", None],
+                "amount": [7.0, 3.0, None, 8.0, 9.0],
+            },
+            include=["pandas", "polars"],
+        ),
+    )
+    @pytest.mark.parametrize(
+        ("aggregation", "expected"),
+        [
+            ("sum", 10),
+            ("count", 3),
+            ("mean", 5),
+            ("median", 5),
+            ("min", 3),
+            ("max", 7),
+        ],
+    )
+    def test_pivot_null_keys(
+        df: DataFrameType, aggregation: Aggregation, expected: float
+    ) -> None:
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter", "channel"],
+            index_column_ids=["store", "year"],
+            value_column_ids=["amount"],
+            aggregation=aggregation,
+        )
+        result = collect_df(apply(df, transform))
+        assert len(result) == 3
+        missing_store = result.filter(nw.col("store").is_null())
+        assert missing_store[f"amount_q1_web_{aggregation}"][1] == (
+            1 if aggregation == "count" else 8
+        )
+        assert missing_store[f"amount_q1_None_{aggregation}"][0] == expected
+        north = result.filter(nw.col("store") == "north")
+        assert north[f"amount_q2_None_{aggregation}"][0] == (
+            1 if aggregation == "count" else 9
+        )
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        "df",
+        create_test_dataframes(
+            {"i": [1, 1], "k": ["None", None], "v": [10, 7]},
+            include=["pandas", "polars"],
+        ),
+    )
+    def test_pivot_distinguishes_null_from_literal(df: DataFrameType) -> None:
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        result = collect_df(apply(df, transform))
+        assert result["v_None_sum"][0] == 10
+        assert result["v_None__sum"][0] == 7
+
+    @staticmethod
+    def test_pivot_nullable_boolean_index() -> None:
+        df = pd.DataFrame(
+            {
+                "i": pd.Series([False, None, True], dtype="boolean"),
+                "k": ["x"] * 3,
+                "v": [10, 7, 30],
+            }
+        )
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        result = collect_df(apply(df, transform))
+        assert result["v_x_sum"].to_list() == [7, 10, 30]
+        assert result["i"].is_null().to_list() == [True, False, False]
+
+    @staticmethod
+    @pytest.mark.parametrize("keys", [[["x"], ["y"]], [{"a": 1}, {"a": 2}]])
+    def test_pivot_nested_labels(keys: list[Any]) -> None:
+        import polars as pl
+
+        df = pl.DataFrame({"i": [1, 1], "k": keys, "v": [10, 7]})
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        result = collect_df(apply(df, transform))
+        assert result[f"v_{keys[0]}_sum"][0] == 10
+        assert result[f"v_{keys[1]}_sum"][0] == 7
+
+    @staticmethod
+    def test_pivot_mixed_missing_labels() -> None:
+        df = pd.DataFrame(
+            {
+                "i": [1, 1, 1],
+                "k": pd.Series([None, float("nan"), pd.NA], dtype=object),
+                "v": [1, 2, 3],
+            }
+        )
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        result = collect_df(apply(df, transform))
+        assert result.rows() == [(1, 6)]
+
+    @staticmethod
+    @pytest.mark.parametrize("aggregation", ["min", "max"])
+    def test_pivot_preserves_extrema(aggregation: Aggregation) -> None:
+        df = pd.DataFrame(
+            {
+                "i": [1, 1],
+                "k": ["a", "b"],
+                "n": [2**53 + 1, 2**53 + 3],
+                "s": pd.Series(["x", "y"], dtype=object),
+            }
+        )
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["n", "s"], aggregation
+        )
+        result = collect_df(apply(df, transform))
+        for label, number, string in zip(df.k, df.n, df.s, strict=True):
+            assert int(result[f"n_{label}_{aggregation}"][0]) == number
+            assert result[f"s_{label}_{aggregation}"][0] == string
+
+    @staticmethod
+    def test_pivot_boolean_sums_are_integers() -> None:
+        df = pd.DataFrame(
+            {
+                "i": [1, 1, 1, 2, 2],
+                "k": ["a", "b", "a", "b", "a"],
+                "v": [True, True, True, False, True],
+            }
+        )
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        result = collect_df(apply(df, transform))
+        assert result.rows() == [(1, 2, 1), (2, 1, 0)]
+        assert result["v_a_sum"].dtype.is_integer()
+        assert result["v_b_sum"].dtype.is_integer()
 
     @staticmethod
     def test_pivot_count_preserves_boolean_index_dtype() -> None:

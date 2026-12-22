@@ -4,7 +4,6 @@ from __future__ import annotations
 import datetime
 import decimal
 from dataclasses import replace
-from functools import reduce
 from typing import TYPE_CHECKING, Any, assert_never, overload
 
 import narwhals.stable.v2 as nw
@@ -64,6 +63,23 @@ __all__ = [
 
 
 DataFrame = nw.LazyFrame[IntoLazyFrame]
+
+
+def _pivot_names(
+    rows: list[tuple[Any, ...]], index_columns: list[str], aggregation: str
+) -> list[str]:
+    # Reserve literal names before assigning names to rows with nulls.
+    names = [""] * len(rows)
+    used = set(index_columns)
+    for i, row in sorted(
+        enumerate(rows), key=lambda item: (None in item[1], repr(item[1]))
+    ):
+        name = "_".join(map(str, row))
+        while f"{name}_{aggregation}" in used:
+            name += "_"
+        names[i] = f"{name}_{aggregation}"
+        used.add(names[i])
+    return names
 
 
 def convert_value(v: Any, converter: Callable[[str], Any]) -> Any:
@@ -437,6 +453,9 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
             else:
                 assert_never(agg_func)
 
+        # pandas can retain null groups when there are no columns to aggregate.
+        if transform.drop_na:
+            df = df.drop_nulls(subset=transform.column_ids)
         return df.group_by(transform.column_ids).agg(aggs)
 
     @staticmethod
@@ -629,12 +648,30 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
         if keep == "any" or keep == "none":
             return df.unique(subset=transform.column_ids, keep=keep)
         if keep == "first" or keep == "last":
-            # Note: narwhals unique requires collecting first for unique with keep "first/last
-            return (
-                df.collect()
-                .unique(subset=transform.column_ids, keep=keep)
-                .lazy()
-            )
+            # Narwhals needs an eager frame to preserve input order.
+            frame = df.collect()
+            if (
+                frame.implementation is nw.Implementation.PYARROW
+                and not DependencyManager.narwhals.has_at_version(
+                    min_version="2.29.0", quiet=True
+                )
+            ):
+                # Older Narwhals ignores maintain_order on PyArrow.
+                index = "__marimo_row_index"
+                while index in frame.columns:
+                    index += "_"
+                return (
+                    frame.with_row_index(index)
+                    .unique(
+                        subset=transform.column_ids or frame.columns, keep=keep
+                    )
+                    .sort(index)
+                    .drop(index)
+                    .lazy()
+                )
+            return frame.unique(
+                subset=transform.column_ids, keep=keep, maintain_order=True
+            ).lazy()
         assert_never(keep)
 
     @staticmethod
@@ -680,25 +717,80 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
             .unique()
             .sort(by=transform.column_ids)
             .collect()
-            .rows()
         )
 
-        dfs = []
-        for raw_pivot_column in raw_pivot_columns:
-            aggs = []
-            mask = reduce(
-                lambda x, y: x & y,
-                [
-                    nw.col(on_col) == on_val
-                    for on_col, on_val in zip(
-                        transform.column_ids, raw_pivot_column, strict=False
+        rows = raw_pivot_columns.rows()
+        if df.implementation.is_pandas():
+            # pandas can return distinct None, NaN and NA labels for one group.
+            nulls = raw_pivot_columns.select(nw.all().is_null())
+            rows = list(
+                dict.fromkeys(
+                    tuple(
+                        None if missing else value
+                        for value, missing in zip(row, flags, strict=True)
                     )
-                ],
-            )
-            for value_column in value_columns:
-                expr = nw.col(value_column).alias(
-                    f"{value_column}_{'_'.join(map(str, raw_pivot_column))}_{transform.aggregation}"
+                    for row, flags in zip(rows, nulls.rows(), strict=True)
                 )
+            )
+
+        # Narwhals joins do not match nulls. Dense ranks start at one, so zero
+        # can represent missing keys without changing the original index.
+        join_keys = list(index_columns)
+        temporary = []
+        counts = (
+            df.select(nw.col(*index_columns).null_count()).collect().row(0)
+        )
+        for i, count in enumerate(counts):
+            if count:
+                key = f"__marimo_pivot_{i}"
+                while key in columns:
+                    key += "_"
+                index = nw.col(index_columns[i])
+                # pandas 2 can assign nulls the same rank as False.
+                df = df.with_columns(
+                    nw.when(index.is_null())
+                    .then(0)
+                    .otherwise(index.rank("dense"))
+                    .alias(key)
+                )
+                join_keys[i] = key
+                temporary.append(key)
+
+        result = df.select(*index_columns, *temporary).unique(subset=join_keys)
+        fields = [(col, *row) for row in rows for col in value_columns]
+        names = iter(
+            _pivot_names(fields, index_columns, transform.aggregation)
+        )
+
+        # Python datetimes truncate nanoseconds. Use the original precision for
+        # comparisons and the Python values only for display names.
+        keys = [nw.col(key) for key in transform.column_ids]
+        if df.implementation.is_polars():
+            ns_keys = {
+                key
+                for key, dtype in raw_pivot_columns.schema.items()
+                if isinstance(dtype, nw.Datetime) and dtype.time_unit == "ns"
+            }
+            if ns_keys:
+                keys = [
+                    nw.col(key).cast(nw.Int64)
+                    if key in ns_keys
+                    else nw.col(key)
+                    for key in transform.column_ids
+                ]
+                rows = raw_pivot_columns.select(*keys).rows()
+
+        for row in rows:
+            mask = nw.all_horizontal(
+                [
+                    key.is_null() if value is None else key == value
+                    for key, value in zip(keys, row, strict=True)
+                ],
+                ignore_nulls=False,
+            )
+            aggs = []
+            for value_column in value_columns:
+                expr = nw.col(value_column).alias(next(names))
                 if transform.aggregation == "count":
                     aggs.append(expr.len())
                 elif transform.aggregation == "sum":
@@ -715,11 +807,12 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
                     raise ValueError(
                         f"Unsupported aggregation function: {transform.aggregation}"
                     )
-            dfs.append(df.filter(mask).group_by(*index_columns).agg(*aggs))
 
-        result = df.select(*index_columns).unique()
-        for df_ in dfs:
-            result = result.join(df_, on=index_columns, how="left")
+            part = df.filter(mask).group_by(*join_keys).agg(*aggs)
+            result = result.join(part, on=join_keys, how="left")
+
+        if temporary:
+            result = result.drop(*temporary)
         if transform.aggregation in {"count", "sum"}:
             result = result.with_columns(
                 nw.exclude(*index_columns).fill_null(0)
@@ -740,9 +833,7 @@ class NarwhalsTransformHandler(TransformHandler[DataFrame]):
             printer = python_print_pandas
         elif _is_polars_dataframe_or_lazyframe(native_df):
             printer = python_print_polars
-        elif nw.dependencies.is_pyarrow_table(
-            native_df
-        ) or nw.dependencies.is_duckdb_relation(native_df):
+        elif df.implementation.is_pyarrow() or df.implementation.is_duckdb():
             if filter_schemas is None:
                 filter_schemas = dict.fromkeys(
                     range(len(transforms)), df.collect_schema()

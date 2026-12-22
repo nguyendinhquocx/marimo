@@ -44,6 +44,8 @@ from marimo._plugins.ui._impl.dataframes.transforms.types import (
     Transform,
     Transformations,
     TransformType,
+    UniqueKeep,
+    UniqueTransform,
 )
 from marimo._runtime.functions import EmptyArgs
 
@@ -336,6 +338,63 @@ def test_copy_code_negated_comparison_with_nan() -> None:
     _assert_filter_matches_runtime(
         {"df": table}, FilterCondition("x", ">", value=1, negate=True)
     )
+
+
+@pytest.mark.parametrize("backend", ["pandas", "polars", "ibis"])
+@pytest.mark.parametrize("drop_na", [True, False])
+def test_group_by_drop_na(backend: str, drop_na: bool) -> None:
+    module = pytest.importorskip(backend)
+    data = {"a": ["x", None, "y"], "b": ["a", "b", None], "c": [None, 2, 3]}
+    df = module.memtable(data) if backend == "ibis" else module.DataFrame(data)
+    transform = GroupByTransform(
+        type=TransformType.GROUP_BY,
+        column_ids=["a", "b"],
+        drop_na=drop_na,
+        aggregation="count",
+        aggregation_column_ids=["c"],
+    )
+    code = NarwhalsTransformHandler.as_python_code(
+        nw.from_native(df).lazy(), "df", list(data), [transform]
+    )
+    assert code is not None
+    namespace = {"df": df, "pl": module}
+    exec(code, namespace)
+    result = nw.from_native(namespace["df_next"]).lazy().collect()
+    assert sorted(result["c_count"].to_list()) == (
+        [0] if drop_na else [0, 1, 1]
+    )
+
+
+def test_pandas_group_by_only_keys_drop_na() -> None:
+    pd = pytest.importorskip("pandas")
+    df = pd.DataFrame({"a": ["x", None, "y", "x"], "b": ["a", "b", None, "a"]})
+    transform = GroupByTransform(
+        type=TransformType.GROUP_BY,
+        column_ids=["a", "b"],
+        drop_na=True,
+        aggregation="sum",
+        aggregation_column_ids=[],
+    )
+    result = NarwhalsTransformHandler.handle_group_by(
+        nw.from_native(df).lazy(), transform
+    ).collect()
+    code = python_print_pandas("df", list(df.columns), transform)
+    copied = eval(code, {"df": df})
+    assert result.rows() == nw.from_native(copied).rows() == [("x", "a")]
+
+
+@pytest.mark.parametrize(
+    ("keep", "expected"), [("first", [1, 2, 3]), ("last", [3, 4, 5])]
+)
+def test_polars_unique_order(keep: UniqueKeep, expected: list[int]) -> None:
+    pl = pytest.importorskip("polars")
+    df = pl.DataFrame({"a": ["b", "a", "c", "a", "b"], "b": [1, 2, 3, 4, 5]})
+    transform = UniqueTransform(
+        type=TransformType.UNIQUE, column_ids=["a"], keep=keep
+    )
+    code = python_print_polars("df", df.columns, transform)
+    assert "maintain_order=True" in code
+    assert eval(code, {"df": df})["b"].to_list() == expected
 
 
 def _assert_filter_matches_runtime(
@@ -2008,6 +2067,200 @@ class TestCombinedTransforms:
 
         self._test_transforms(pl_dataframe, transforms)
         self._test_transforms(pd_dataframe, transforms)
+
+    @pytest.mark.parametrize("backend", ["pandas", "polars"])
+    def test_pivot_null_keys(self, backend: str):
+        import pandas as pd
+        import polars as pl
+
+        data = {
+            "store": [None, 1.0, 1.0],
+            "region": ["west", "east", "east"],
+            "quarter": ["q1", "q1", "q2"],
+            "channel": [None, None, "web"],
+            "amount": [7.0, 4.0, 6.0],
+        }
+        df = pd.DataFrame(data) if backend == "pandas" else pl.DataFrame(data)
+        transform = PivotTransform(
+            type=TransformType.PIVOT,
+            column_ids=["quarter", "channel"],
+            index_column_ids=["store", "region"],
+            value_column_ids=["amount"],
+            aggregation="sum",
+        )
+        self._test_transforms(df, Transformations([transform]))
+
+    @pytest.mark.parametrize("backend", ["pandas", "polars"])
+    def test_pivot_null_label_collision(self, backend: str):
+        import pandas as pd
+        import polars as pl
+
+        data = {"i": [1, 1], "k": [None, "None"], "v": [7, 10]}
+        df = pd.DataFrame(data) if backend == "pandas" else pl.DataFrame(data)
+        transform = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+        )
+        select = SelectColumnsTransform(
+            TransformType.SELECT_COLUMNS, ["v_None_sum", "v_None__sum"]
+        )
+        self._test_transforms(df, Transformations([transform, select]))
+
+    @pytest.mark.parametrize("backend", ["pandas", "polars"])
+    def test_pivot_composite_null_label_collision(self, backend: str):
+        import pandas as pd
+        import polars as pl
+
+        data = {
+            "i": [1, 1],
+            "k": [None, "None_a"],
+            "l": ["a_b", "b"],
+            "v": [10, 7],
+        }
+        df = pd.DataFrame(data) if backend == "pandas" else pl.DataFrame(data)
+        pivot = PivotTransform(
+            TransformType.PIVOT, ["k", "l"], ["i"], ["v"], "sum"
+        )
+        select = SelectColumnsTransform(
+            TransformType.SELECT_COLUMNS, ["v_None_a_b_sum", "v_None_a_b__sum"]
+        )
+        self._test_transforms(df, Transformations([pivot, select]))
+
+    @pytest.mark.parametrize("backend", ["pandas", "polars"])
+    def test_pivot_value_column_collision(self, backend: str):
+        import pandas as pd
+        import polars as pl
+
+        data = {
+            "i": [1, 1],
+            "k": ["net_None", None],
+            "sales": [10, 7],
+            "sales_net": [30, 40],
+        }
+        df = pd.DataFrame(data) if backend == "pandas" else pl.DataFrame(data)
+        pivot = PivotTransform(
+            TransformType.PIVOT, ["k"], ["i"], ["sales", "sales_net"], "sum"
+        )
+        select = SelectColumnsTransform(
+            TransformType.SELECT_COLUMNS,
+            ["sales_net_None_sum", "sales_net_None__sum"],
+        )
+        transforms = Transformations([pivot, select])
+        result = _apply_transforms(
+            nw.from_native(df).lazy(), NarwhalsTransformHandler(), transforms
+        )
+        assert result.collect().rows() == [(10, 40)]
+        self._test_transforms(df, transforms)
+
+    def test_pandas_pivot_object_integer_index(self):
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "i": pd.Series([2**53, None, 2**53 + 1], dtype=object),
+                "k": ["x"] * 3,
+                "v": [3, 4, 5],
+            }
+        )
+        pivot = PivotTransform(TransformType.PIVOT, ["k"], ["i"], ["v"], "sum")
+        code = python_print_transforms(
+            "df", list(df.columns), [pivot], python_print_pandas
+        )
+        loc = {"df": df, "pd": pd}
+        exec(code, {}, loc)
+        result = loc["df_next"]
+        assert pd.isna(result["i"].iloc[0])
+        assert result["i"].tolist()[1:] == [2**53, 2**53 + 1]
+        assert result["v_x_sum"].tolist() == [4, 3, 5]
+
+    def test_pandas_pivot_object_integer_labels(self):
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "i": [1, 1, 1],
+                "k": pd.Series([1, None, 2], dtype=object),
+                "v": [3, 4, 5],
+            }
+        )
+        pivot = PivotTransform(TransformType.PIVOT, ["k"], ["i"], ["v"], "sum")
+        select = SelectColumnsTransform(
+            TransformType.SELECT_COLUMNS, ["v_1_sum", "v_None_sum", "v_2_sum"]
+        )
+        self._test_transforms(df, Transformations([pivot, select]))
+
+    @pytest.mark.parametrize("backend", ["pandas", "polars"])
+    def test_pivot_reserves_all_index_names(self, backend: str):
+        import pandas as pd
+        import polars as pl
+
+        index = ["v_None__sum", "v_None___sum"]
+        data = {
+            index[0]: [1, 1],
+            index[1]: [2, 2],
+            "k": ["None", None],
+            "v": [10, 7],
+        }
+        df = pd.DataFrame(data) if backend == "pandas" else pl.DataFrame(data)
+        pivot = PivotTransform(TransformType.PIVOT, ["k"], index, ["v"], "sum")
+        select = SelectColumnsTransform(
+            TransformType.SELECT_COLUMNS,
+            [*index, "v_None_sum", "v_None____sum"],
+        )
+        transforms = Transformations([pivot, select])
+        result = _apply_transforms(
+            nw.from_native(df).lazy(), NarwhalsTransformHandler(), transforms
+        )
+        assert result.collect().rows() == [(1, 2, 10, 7)]
+        self._test_transforms(df, transforms)
+
+    def test_polars_pivot_nanosecond_keys(self):
+        import polars as pl
+
+        df = pl.DataFrame(
+            {
+                "i": [1, 1, 1],
+                "k": pl.Series([1, 2, None], dtype=pl.Datetime("ns")),
+                "v": [10, 7, 4],
+            }
+        )
+        pivot = PivotTransform(TransformType.PIVOT, ["k"], ["i"], ["v"], "sum")
+        result = NarwhalsTransformHandler.handle_pivot(
+            nw.from_native(df.lazy()), pivot
+        )
+        assert result.collect().rows() == [(1, 4, 10, 7)]
+        self._test_transforms(df, Transformations([pivot]))
+
+    def test_polars_pivot_index_named_none(self):
+        import polars as pl
+
+        df = pl.DataFrame({"None": [1, 1], "k": [None, "x"], "v": [7, 10]})
+        pivot = PivotTransform(
+            TransformType.PIVOT, ["k"], ["None"], ["v"], "sum"
+        )
+        self._test_transforms(df, Transformations([pivot]))
+
+    def test_pivot_datetime_then_select(self):
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "i": [1, 1],
+                "k": pd.date_range("2020-01-01", periods=2),
+                "v": [1, 2],
+            }
+        )
+        transforms = Transformations(
+            [
+                PivotTransform(
+                    TransformType.PIVOT, ["k"], ["i"], ["v"], "sum"
+                ),
+                SelectColumnsTransform(
+                    TransformType.SELECT_COLUMNS,
+                    ["i", "v_2020-01-01 00:00:00_sum"],
+                ),
+            ]
+        )
+        self._test_transforms(df, transforms)
 
     def test_pivot_count_fills_null_with_zero(self):
         """Test that pivot with count aggregation fills null values with 0.
