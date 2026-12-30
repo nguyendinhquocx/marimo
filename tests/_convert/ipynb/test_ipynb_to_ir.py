@@ -225,6 +225,32 @@ def test_transform_magic_commands():
     ]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("result = (10\n% 3\n)", 1),
+        ('result = """start\n%time x\nend"""', "start\n%time x\nend"),
+        ('result = """start\n%\nend"""', "start\n%\nend"),
+    ],
+)
+def test_magic_preserves_python(source: str, expected: object) -> None:
+    (converted,) = transform_magic_commands([f"%matplotlib inline\n{source}"])
+    namespace: dict[str, object] = {}
+    exec(converted, namespace)
+    assert namespace["result"] == expected
+
+
+@pytest.mark.parametrize("path", [r"C:\work", "work("])
+def test_magic_arguments_do_not_hide_later_magics(path: str) -> None:
+    source = f"%cd {path}\n%matplotlib inline\nresult = 1"
+    (converted,) = transform_magic_commands([source])
+    assert converted == (
+        f"import os\nos.chdir({path!r})\n"
+        "# '%matplotlib inline' command supported automatically in marimo\n"
+        "result = 1"
+    )
+
+
 def test_transform_magic_command_with_code():
     sources = dd(
         [
@@ -944,6 +970,44 @@ def test_transform_duplicate_definitions_with_multiple_variables():
                 "x_3, y_2, z_1 = (y_1, z, x_2)\nprint(x_3, y_2, z_1)",
             ]
         ),
+    )
+
+
+def test_rename_ignores_unrelated_parameter() -> None:
+    sources = [
+        "count = 0",
+        "count = 1",
+        (
+            "def other(count_1):\n    return count_1\n"
+            "def get():\n    global count\n    return count"
+        ),
+    ]
+    assert_sources_equal(
+        transform_duplicate_definitions(sources),
+        [
+            "count = 0",
+            "count_1 = 1",
+            (
+                "def other(count_1):\n    return count_1\n"
+                "def get():\n    global count_1\n    return count_1"
+            ),
+        ],
+    )
+
+
+def test_read_only_globals_follow_their_bindings() -> None:
+    sources = [
+        "x = y = 0",
+        "x = 1",
+        "y = 2\ndef get():\n    global x, y\n    return x, y",
+    ]
+    assert_sources_equal(
+        transform_duplicate_definitions(sources),
+        [
+            "x = y = 0",
+            "x_1 = 1",
+            "y_1 = 2\ndef get():\n    global x_1, y_1\n    return x_1, y_1",
+        ],
     )
 
 
